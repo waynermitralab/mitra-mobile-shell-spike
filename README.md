@@ -827,7 +827,11 @@ generated project, for when that project lives in its own repository. It reads
   (no public API), creating the app and uploading its first AAB in Play Console, and creating
   the Play service account key.
 - Cloud signing needs an App Store Connect API key with the Admin role; an App Manager key
-  archives but fails on export.
+  fails on export. Only the export signs: the archive is built unsigned and signed ad hoc with the
+  app's entitlements, so no run asks Apple for an Apple Development certificate (with automatic
+  signing in the archive, each GitHub-hosted run made one and the next run failed with "Revoke
+  certificate"). The upload sends the exported `.ipa` after its signature and entitlements are
+  checked.
 - App Store Connect only accepts builds made with the iOS 26 SDK, hence the `macos-26` runner.
 - The shell loads the published URL; offline it shows a fallback page only. An App Store
   submission still has to meet the store rules for apps that are mostly a WebView.
