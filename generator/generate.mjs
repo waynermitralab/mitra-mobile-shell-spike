@@ -103,6 +103,10 @@ const MARK_FRAME = 0.04;
 const BACKGROUND_TOLERANCE = 12;
 const MARK_TOLERANCE = 28;
 const MARK_ALPHA = 40;
+// Side of the notification small icon per density (24dp), see statusBarMark.
+const STATUS_ICON_PX = { mdpi: 24, hdpi: 36, xhdpi: 48, xxhdpi: 72, xxxhdpi: 96 };
+// The notification channel of push on Android, see writePushResources.
+const PUSH_CHANNEL_ID = "push";
 // Below this side a raster logo is upscaled enough to look soft on the 1024 px store icon.
 const SOFT_ICON_PX = 512;
 // A web manifest is a few KB; the cap only keeps a hostile host from filling the memory of the run.
@@ -806,6 +810,7 @@ async function composeBrand(dir, logoPath, theme) {
     frames.push(await onto(frame, SPLASH_ICON_PX, clear));
   }
   const iosMark = await markAt(IOS_MARK_CIRCLE_PX);
+  const status = fullBleed ? null : await statusBarMark(sharp, cropped);
 
   const out = join(dir, "assets", "composed");
   mkdirSync(out, { recursive: true });
@@ -813,7 +818,38 @@ async function composeBrand(dir, logoPath, theme) {
     ["splash", splash], ["splash-dark", splash]]) {
     writeFileSync(join(out, `${name}.png`), bytes);
   }
-  return { bg, branch: kind.kind, isDarkBg: isDark(bg), side, box, markFound: Boolean(plan.hit), foreground, iconBackground, frames, iosMark };
+  return { bg, branch: kind.kind, isDarkBg: isDark(bg), side, box, markFound: Boolean(plan.hit), foreground, iconBackground, frames, iosMark,
+    statusIcons: status ? status.icons : null, accent: status ? status.accent : null };
+}
+
+// Android draws the small icon of a notification from its alpha channel alone: white in the status
+// bar, tinted with default_notification_color in the shade. The launcher icon there is a grey disc,
+// so the mark becomes a white silhouette on 24dp, inside the 2dp margin of the system icons, and
+// the mean color of its opaque pixels becomes the tint, unless it is too light to read on the
+// light shade. Null when nothing of the mark is opaque; then the generic bell is used.
+async function statusBarMark(sharp, mark) {
+  const { data, info } = await sharp(mark).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  let r = 0, g = 0, b = 0, n = 0;
+  for (let o = 0; o < data.length; o += 4) {
+    if (data[o + 3] > MARK_ALPHA) { r += data[o]; g += data[o + 1]; b += data[o + 2]; n++; }
+    data[o] = data[o + 1] = data[o + 2] = 255;
+  }
+  if (!n) return null;
+  const white = await sharp(data, { raw: { width: info.width, height: info.height, channels: 4 } }).png().toBuffer();
+  const icons = {};
+  for (const [density, px] of Object.entries(STATUS_ICON_PX)) {
+    const inner = Math.round((px * 20) / 24);
+    const fitted = await sharp(white).resize({ width: inner, height: inner, fit: "inside" }).png().toBuffer();
+    icons[density] = await sharp({ create: { width: px, height: px, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
+      .composite([{ input: fitted, gravity: "center" }]).png().toBuffer();
+  }
+  const mean = [r, g, b].map((c) => Math.round(c / n));
+  return { icons, accent: pushAccent(mean) };
+}
+// The tint of the notification: the mark's color when it reads on the light shade, else none.
+function pushAccent([r, g, b]) {
+  if (0.299 * r + 0.587 * g + 0.114 * b > 200) return null;
+  return `#${[r, g, b].map((c) => c.toString(16).padStart(2, "0")).join("")}`;
 }
 
 // The generator before the composition existed: the logo goes to capacitor-assets as it is, which
@@ -823,7 +859,7 @@ function useLogoAsIs(dir, logoPath, theme) {
   rmSync(out, { recursive: true, force: true });
   mkdirSync(out, { recursive: true });
   writeFileSync(join(out, `logo${extname(logoPath)}`), readFileSync(logoPath));
-  return { bg: theme, branch: "fallback", isDarkBg: isDark(theme), side: 0, box: { w: 0, h: 0 }, markFound: false, frames: [], iosMark: null };
+  return { bg: theme, branch: "fallback", isDarkBg: isDark(theme), side: 0, box: { w: 0, h: 0 }, markFound: false, frames: [], iosMark: null, statusIcons: null, accent: null };
 }
 function capacitorAssetsArgs(brand) {
   const args = ["capacitor-assets", "generate", "--assetPath", "assets/composed"];
@@ -1052,6 +1088,8 @@ function patchAndroid(dir, { appId, host, versionName, buildNumber, callbackSche
     if (!manifest.includes("POST_NOTIFICATIONS")) fail("AndroidManifest layout changed, the notification permission was not added");
     // The Capacitor template applies the google-services Gradle plugin when this file exists.
     writeFileSync(join(app, "google-services.json"), googleServices);
+    writePushResources(join(app, "src", "main", "res"), brand);
+    manifest = withPushDefaults(manifest, Boolean(brand.accent));
   }
   writeFileSync(manifestPath, manifest);
 
@@ -1059,7 +1097,7 @@ function patchAndroid(dir, { appId, host, versionName, buildNumber, callbackSche
   const javaDir = join(app, "src", "main", "java", ...appId.split("."));
   const mainActivity = join(javaDir, "MainActivity.java");
   if (!existsSync(mainActivity)) fail(`cap add did not create ${mainActivity}`);
-  writeFileSync(mainActivity, mainActivityJava(appId, callbackScheme, backgroundAudio));
+  writeFileSync(mainActivity, mainActivityJava(appId, callbackScheme, backgroundAudio, Boolean(googleServices)));
   for (const name of ["MediaPermissionGate.java", "PopupPolicy.java", "ShellPopups.java", "ShellSignIn.java", "ShellWebChromeClient.java", "ShellSystemBars.java", ...(backgroundAudio ? VOICE_CLASSES : [])]) {
     writeFileSync(join(javaDir, name), androidTemplate(name, { appId, host, authHosts, consentHosts, returnPath }));
   }
@@ -1199,9 +1237,12 @@ ${entitlements.join("\n")}
   writeFileSync(pbxPath, pbx);
 }
 
-function mainActivityJava(appId, callbackScheme, backgroundAudio = false) {
+function mainActivityJava(appId, callbackScheme, backgroundAudio = false, push = false) {
   return `package ${appId};
-
+${push ? `
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.os.Build;` : ""}
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.net.Uri;
@@ -1243,7 +1284,8 @@ public class MainActivity extends BridgeActivity {
     // because it adds a listener to the bridge.
     @Override
     public void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
+        super.onCreate(savedInstanceState);${push ? `
+        createPushChannel();` : ""}
         if (getBridge() != null && getBridge().getWebView() != null) {
             popups = new ShellPopups(getBridge());
             getBridge().getWebView().setWebChromeClient(new ShellWebChromeClient(getBridge(), popups));
@@ -1253,7 +1295,19 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    // Lets the unit test replace the system browser, which it cannot run.
+${push ? `// Firebase posts a push that names no channel on the one in the manifest
+    // (default_notification_channel_id) only when that channel exists, and on its own
+    // "Miscellaneous" otherwise. Created at every start, which also renames it when the language of
+    // the phone changes; the importance the person chose in the settings is kept.
+    private void createPushChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager == null) return;
+        manager.createNotificationChannel(new NotificationChannel(${JSON.stringify(PUSH_CHANNEL_ID)},
+            getString(R.string.shell_push_channel), NotificationManager.IMPORTANCE_HIGH));
+    }
+
+    ` : ""}// Lets the unit test replace the system browser, which it cannot run.
     ShellPopups popups() {
         return popups;
     }
@@ -1424,6 +1478,50 @@ function writeVoiceNotificationIcon(res) {
         android:pathData="M12,14c1.66,0 3,-1.34 3,-3L15,5c0,-1.66 -1.34,-3 -3,-3S9,3.34 9,5v6c0,1.66 1.34,3 3,3zM17.3,11c0,3 -2.54,5.1 -5.3,5.1S6.7,14 6.7,11L5,11c0,3.41 2.72,6.23 6,6.72L11,21h2v-3.28c3.28,-0.48 6,-3.3 6,-6.72h-1.7z" />
 </vector>
 `);
+}
+
+// What Firebase needs to show a push that names neither icon nor channel the app's way: the white
+// mark of the app (statusBarMark; the generic bell when the logo has no mark), its color, and the
+// name of the channel in English and Portuguese. Without them Android shows a grey disc and files
+// the push under "Miscellaneous".
+function writePushResources(res, brand) {
+  if (brand.statusIcons) {
+    for (const [density, bytes] of Object.entries(brand.statusIcons)) {
+      mkdirSync(join(res, `drawable-${density}`), { recursive: true });
+      writeFileSync(join(res, `drawable-${density}`, "ic_stat_push.png"), bytes);
+    }
+  } else {
+    mkdirSync(join(res, "drawable"), { recursive: true });
+    writeFileSync(join(res, "drawable", "ic_stat_push.xml"), `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,22c1.1,0 2,-0.9 2,-2h-4c0,1.1 0.89,2 2,2zM18,16v-5c0,-3.07 -1.64,-5.64 -4.5,-6.32V4c0,-0.83 -0.67,-1.5 -1.5,-1.5s-1.5,0.67 -1.5,1.5v0.68C7.63,5.36 6,7.92 6,11v5l-2,2v1h16v-1l-2,-2z" />
+</vector>
+`);
+  }
+  const values = (strings) => `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n${strings.join("\n")}\n</resources>\n`;
+  mkdirSync(join(res, "values"), { recursive: true });
+  mkdirSync(join(res, "values-pt"), { recursive: true });
+  writeFileSync(join(res, "values", "shell_push.xml"), values([
+    `    <string name="shell_push_channel">Notifications</string>`,
+    ...(brand.accent ? [`    <color name="shell_push_accent">${brand.accent}</color>`] : [])
+  ]));
+  writeFileSync(join(res, "values-pt", "shell_push.xml"), values([`    <string name="shell_push_channel">Notificações</string>`]));
+}
+function withPushDefaults(manifest, accent) {
+  const entries = [
+    `<meta-data android:name="com.google.firebase.messaging.default_notification_icon" android:resource="@drawable/ic_stat_push" />`,
+    `<meta-data android:name="com.google.firebase.messaging.default_notification_channel_id" android:value="${PUSH_CHANNEL_ID}" />`,
+    ...(accent ? [`<meta-data android:name="com.google.firebase.messaging.default_notification_color" android:resource="@color/shell_push_accent" />`] : [])
+  ];
+  const anchored = manifest.replace(/\n(\s*)<\/application>/, (closing, indent) => `${entries.map((e) => `\n${indent}    ${e}`).join("")}${closing}`);
+  if (anchored === manifest) fail("AndroidManifest layout changed, the push defaults were not added");
+  return anchored;
 }
 
 // Robolectric runs the generated unit test on a JVM. The resources are needed so that the merged
@@ -2245,6 +2343,13 @@ dependencies {
   const queries = withBrowserQueries(androidManifest);
   assert(queries.includes("<queries>") && queries.includes('<data android:scheme="https" />') && queries.includes("android.support.customtabs.action.CustomTabsService") && queries.trimEnd().endsWith("</manifest>"), "the manifest declares the browser queries");
   assert(withBrowserQueries(queries) === queries, "adding the browser queries twice changes nothing");
+  const pushManifest = `<manifest>\n    <application>\n        <activity android:name=".MainActivity" />\n    </application>\n</manifest>`;
+  const pushDefaults = withPushDefaults(pushManifest, true);
+  assert(pushDefaults.includes('default_notification_icon" android:resource="@drawable/ic_stat_push"') && pushDefaults.includes(`default_notification_channel_id" android:value="${PUSH_CHANNEL_ID}"`) && pushDefaults.includes("@color/shell_push_accent") && pushDefaults.indexOf("default_notification_icon") < pushDefaults.indexOf("</application>"), "push names its icon, channel and color inside <application>");
+  assert(!withPushDefaults(pushManifest, false).includes("default_notification_color"), "no color is declared when the mark has none");
+  assert(pushAccent([229, 143, 9]) === "#e58f09" && pushAccent([250, 250, 250]) === null, "the mark's color tints the notification unless it is too light for the shade");
+  const pushActivity = mainActivityJava("io.example.app", null, false, true);
+  assert(pushActivity.includes("createPushChannel();") && pushActivity.includes(`new NotificationChannel("${PUSH_CHANNEL_ID}"`) && !mainActivityJava("io.example.app", null, false, false).includes("NotificationChannel"), "the channel is created only with push");
   const withBrowser = withBrowserDependency(withTests.replace("dependencies {", "dependencies {\n    implementation project(':capacitor-android')"));
   assert(withBrowser.includes(`androidx.browser:browser:${ANDROIDX_BROWSER_VERSION}`) && withBrowserDependency(withBrowser) === withBrowser, "the app depends on androidx.browser, once");
   const popupsJava = androidTemplate("ShellPopups.java", { appId: "io.example.app", host: "app.example.com:8443", consentHosts: ["accounts.google.com", "github.com"], returnPath: "/oauth/" });

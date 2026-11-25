@@ -743,6 +743,11 @@ Off by default, and then the push plugin is left out of the native projects.
   not be committed.
 - The published page calls Capacitor's `PushNotifications` plugin through the bridge; the
   generated project has an example in `app-snippet/push-example.html`.
+- On Android a push that names neither icon nor channel (what a plain FCM `notification` sends)
+  gets the app's own: the mark as a white status bar icon (`ic_stat_push`, the bell when the logo
+  is full-bleed), tinted with the mark's color, on the channel `push` ("Notifications" /
+  "Notificações"), which the app creates when it opens. Without them Android shows a grey disc
+  and files the push under "Miscellaneous".
 
 ## Workflows
 
