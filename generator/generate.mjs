@@ -105,6 +105,10 @@ const MARK_TOLERANCE = 28;
 const MARK_ALPHA = 40;
 // Side of the notification small icon per density (24dp), see statusBarMark.
 const STATUS_ICON_PX = { mdpi: 24, hdpi: 36, xhdpi: 48, xxhdpi: 72, xxxhdpi: 96 };
+// A pixel of the mark this far (max channel difference) from its main color is a detail, cut out
+// of the notification icon while details are under this share of the mark (see statusBarMark).
+const STATUS_DETAIL_DISTANCE = 96;
+const STATUS_DETAIL_SHARE = 0.25;
 // The notification channel of push on Android, see writePushResources.
 const PUSH_CHANNEL_ID = "push";
 // Below this side a raster logo is upscaled enough to look soft on the 1024 px store icon.
@@ -824,17 +828,16 @@ async function composeBrand(dir, logoPath, theme) {
 
 // Android draws the small icon of a notification from its alpha channel alone: white in the status
 // bar, tinted with default_notification_color in the shade. The launcher icon there is a grey disc,
-// so the mark becomes a white silhouette on 24dp, inside the 2dp margin of the system icons, and
-// the mean color of its opaque pixels becomes the tint, unless it is too light to read on the
-// light shade. Null when nothing of the mark is opaque; then the generic bell is used.
+// so the mark becomes a white silhouette on 24dp, inside the 2dp margin of the system icons. The
+// details drawn in another color on the mark (the eyes of a face, a letter on a badge) would vanish
+// in a plain silhouette, so they are cut out of it, as system icons do: the pixels far from the
+// main color of the mark, when they are a small share of it (a logo of several colors keeps them
+// all). The mean color of what stays is the tint, unless it is too light to read on the light
+// shade. Null when nothing of the mark is opaque; then the generic bell is used.
 async function statusBarMark(sharp, mark) {
   const { data, info } = await sharp(mark).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-  let r = 0, g = 0, b = 0, n = 0;
-  for (let o = 0; o < data.length; o += 4) {
-    if (data[o + 3] > MARK_ALPHA) { r += data[o]; g += data[o + 1]; b += data[o + 2]; n++; }
-    data[o] = data[o + 1] = data[o + 2] = 255;
-  }
-  if (!n) return null;
+  const accent = statusSilhouette(data);
+  if (accent === undefined) return null;
   const white = await sharp(data, { raw: { width: info.width, height: info.height, channels: 4 } }).png().toBuffer();
   const icons = {};
   for (const [density, px] of Object.entries(STATUS_ICON_PX)) {
@@ -843,8 +846,24 @@ async function statusBarMark(sharp, mark) {
     icons[density] = await sharp({ create: { width: px, height: px, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
       .composite([{ input: fitted, gravity: "center" }]).png().toBuffer();
   }
-  const mean = [r, g, b].map((c) => Math.round(c / n));
-  return { icons, accent: pushAccent(mean) };
+  return { icons, accent };
+}
+// Turns the RGBA pixels of the mark into the white silhouette in place, the details cut out (see
+// statusBarMark), and returns the tint: a hex color, null when the mark is too light for it, and
+// undefined when nothing of the mark is opaque.
+function statusSilhouette(data) {
+  const opaque = [];
+  for (let o = 0; o < data.length; o += 4) if (data[o + 3] > MARK_ALPHA) opaque.push(o);
+  if (!opaque.length) return undefined;
+  const meanOf = (offsets) => [0, 1, 2].map((c) => Math.round(offsets.reduce((sum, o) => sum + data[o + c], 0) / offsets.length));
+  const main = meanOf(opaque);
+  const isDetail = (o) => colorDistance([data[o], data[o + 1], data[o + 2]], main) > STATUS_DETAIL_DISTANCE;
+  const details = opaque.filter(isDetail);
+  const cut = details.length > 0 && details.length < opaque.length * STATUS_DETAIL_SHARE;
+  const accent = pushAccent(meanOf(cut ? opaque.filter((o) => !isDetail(o)) : opaque));
+  if (cut) for (const o of details) data[o + 3] = 0;
+  for (let o = 0; o < data.length; o += 4) data[o] = data[o + 1] = data[o + 2] = 255;
+  return accent;
 }
 // The tint of the notification: the mark's color when it reads on the light shade, else none.
 function pushAccent([r, g, b]) {
@@ -2347,6 +2366,27 @@ dependencies {
   const pushDefaults = withPushDefaults(pushManifest, true);
   assert(pushDefaults.includes('default_notification_icon" android:resource="@drawable/ic_stat_push"') && pushDefaults.includes(`default_notification_channel_id" android:value="${PUSH_CHANNEL_ID}"`) && pushDefaults.includes("@color/shell_push_accent") && pushDefaults.indexOf("default_notification_icon") < pushDefaults.indexOf("</application>"), "push names its icon, channel and color inside <application>");
   assert(!withPushDefaults(pushManifest, false).includes("default_notification_color"), "no color is declared when the mark has none");
+  // A 10x10 mark: orange body, a dark 2x2 eye (4% of it), one transparent corner.
+  const markPixels = (eye = [[4, 4], [4, 5], [5, 4], [5, 5]], eyeColor = [40, 20, 0]) => {
+    const px = Buffer.alloc(10 * 10 * 4);
+    for (let i = 0; i < 100; i++) px.set([255, 159, 10, 255], i * 4);
+    px[3] = 0;
+    for (const [x, y] of eye) px.set([...eyeColor, 255], (y * 10 + x) * 4);
+    return px;
+  };
+  const alphaAt = (px, x, y) => px[(y * 10 + x) * 4 + 3];
+  const face = markPixels();
+  assert(statusSilhouette(face) === "#ff9f0a", "the tint is the body color, the dark detail left out of the mean");
+  assert(alphaAt(face, 4, 4) === 0 && alphaAt(face, 5, 5) === 0 && alphaAt(face, 1, 1) === 255 && alphaAt(face, 0, 0) === 0 && face[(1 * 10 + 1) * 4] === 255, "the detail is cut out, the body stays opaque and white, the clear corner stays clear");
+  const near = markPixels(undefined, [200, 120, 0]);
+  statusSilhouette(near);
+  assert(alphaAt(near, 4, 4) === 255, "a detail close to the main color is part of the shape");
+  const bigEye = [];
+  for (let y = 0; y < 10; y++) for (let x = 0; x < 3; x++) bigEye.push([x, y]);
+  const split = markPixels(bigEye);
+  statusSilhouette(split);
+  assert(alphaAt(split, 1, 5) === 255 && alphaAt(split, 6, 5) === 255, "a second color over the share limit is kept, so a logo of several colors keeps its whole shape");
+  assert(statusSilhouette(Buffer.alloc(16)) === undefined, "a mark with nothing opaque has no silhouette");
   assert(pushAccent([229, 143, 9]) === "#e58f09" && pushAccent([250, 250, 250]) === null, "the mark's color tints the notification unless it is too light for the shade");
   const pushActivity = mainActivityJava("io.example.app", null, false, true);
   assert(pushActivity.includes("createPushChannel();") && pushActivity.includes(`new NotificationChannel("${PUSH_CHANNEL_ID}"`) && !mainActivityJava("io.example.app", null, false, false).includes("NotificationChannel"), "the channel is created only with push");
